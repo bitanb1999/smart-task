@@ -1,0 +1,354 @@
+openapi: 3.0.3
+info:
+  title: Smart Tasks API
+  version: 1.0.0
+  description: |
+    Task API with natural-language creation, subtasks, idempotent POSTs, and one
+    consistent error shape. Every 4xx/5xx response body is an `Error`.
+servers:
+  - url: http://127.0.0.1:8000/api
+
+tags:
+  - name: Tasks
+  - name: AI
+  - name: Subtasks
+
+paths:
+  /tasks/:
+    get:
+      tags: [Tasks]
+      summary: List tasks (filter, search, order, paginate)
+      parameters:
+        - { name: completed, in: query, schema: { type: boolean } }
+        - { name: priority, in: query, schema: { $ref: "#/components/schemas/Priority" } }
+        - { name: recurrence, in: query, schema: { $ref: "#/components/schemas/Recurrence" } }
+        - { name: due_date, in: query, schema: { type: string, format: date } }
+        - { name: due_after, in: query, description: due_date >= value, schema: { type: string, format: date } }
+        - { name: due_before, in: query, description: due_date <= value, schema: { type: string, format: date } }
+        - { name: parent, in: query, description: Only subtasks of this task id, schema: { type: integer } }
+        - { name: is_subtask, in: query, schema: { type: boolean } }
+        - { name: search, in: query, description: Case-insensitive match on title and description, schema: { type: string } }
+        - name: ordering
+          in: query
+          description: |
+            Comma-separated; prefix `-` for descending. Fields: due_date, priority
+            (low < medium < high), created_at, updated_at, title, id. Unknown fields → 400.
+          schema: { type: string, example: "-priority,due_date" }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: page_size, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 10 } }
+      responses:
+        "200":
+          description: A page of tasks
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TaskPage" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [Tasks]
+      summary: Create a task
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TaskInput" }
+            example: { title: Write report, description: Q4 numbers, priority: high, due_date: "2026-12-15" }
+      responses:
+        "201":
+          description: Created (or replayed — see `Idempotent-Replayed` header)
+          headers:
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Task" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "422": { $ref: "#/components/responses/IdempotencyConflict" }
+
+  /tasks/{id}/:
+    parameters: [{ $ref: "#/components/parameters/TaskId" }]
+    get:
+      tags: [Tasks]
+      summary: Retrieve a task
+      responses:
+        "200":
+          description: The task
+          content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [Tasks]
+      summary: Replace a task
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/TaskInput" } } }
+      responses:
+        "200":
+          description: Updated
+          content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Tasks]
+      summary: Partially update a task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TaskPatch" }
+            example: { completed: true }
+      responses:
+        "200":
+          description: Updated
+          content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Tasks]
+      summary: Delete a task and all of its subtasks
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /tasks/from-text/:
+    post:
+      tags: [AI]
+      summary: Create a task from plain English
+      description: |
+        Runs `parse_task_text(text, today)` and validates its output with the same
+        serializer used for user input. Invalid parser output → 502, nothing saved.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 1000 }
+            example: { text: Remind me to pay rent on the 1st of every month }
+      responses:
+        "201":
+          description: Task created from the parsed text
+          headers:
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Task" }
+              example:
+                id: 1
+                title: Pay rent
+                description: Remind me to pay rent on the 1st of every month
+                completed: false
+                due_date: "2026-12-01"
+                priority: medium
+                recurrence: monthly
+                parent: null
+                subtask_count: 0
+                created_at: "2026-11-27T11:23:17.974707Z"
+                updated_at: "2026-11-27T11:23:17.974716Z"
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "422": { $ref: "#/components/responses/IdempotencyConflict" }
+        "502": { $ref: "#/components/responses/BadAIOutput" }
+        "503": { $ref: "#/components/responses/AIUnavailable" }
+
+  /tasks/{id}/subtasks/:
+    parameters: [{ $ref: "#/components/parameters/TaskId" }]
+    get:
+      tags: [Subtasks]
+      summary: List a task's subtasks (same query parameters as the task list)
+      responses:
+        "200":
+          description: A page of subtasks
+          content: { application/json: { schema: { $ref: "#/components/schemas/TaskPage" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [Subtasks]
+      summary: Create one subtask
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/TaskInput" } } }
+      responses:
+        "201":
+          description: Subtask created
+          content: { application/json: { schema: { $ref: "#/components/schemas/Task" } } }
+        "400":
+          description: Validation failed, or the task is itself a subtask (`INVALID_OPERATION`)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/IdempotencyConflict" }
+
+  /tasks/{id}/breakdown/:
+    parameters: [{ $ref: "#/components/parameters/TaskId" }]
+    post:
+      tags: [AI, Subtasks]
+      summary: Break a task into subtasks
+      description: |
+        Calls `break_down_task(task)`. Every item is validated first; if any item is
+        invalid, none are saved (502). No request body is needed.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      responses:
+        "201":
+          description: Subtasks created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  parent: { type: integer }
+                  subtasks: { type: array, items: { $ref: "#/components/schemas/Task" } }
+        "400":
+          description: The task is itself a subtask (`INVALID_OPERATION`)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/IdempotencyConflict" }
+        "502": { $ref: "#/components/responses/BadAIOutput" }
+
+components:
+  parameters:
+    TaskId:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional, 1-255 characters. Same key + same body → the stored response is
+        returned and nothing is created. Same key + different body (or endpoint) → 422.
+        Only successful responses are stored.
+      schema: { type: string, maxLength: 255 }
+
+  headers:
+    IdempotentReplayed:
+      description: Present and "true" when the response was replayed from the idempotency store
+      schema: { type: string, enum: ["true"] }
+
+  schemas:
+    Priority: { type: string, enum: [low, medium, high] }
+    Recurrence: { type: string, enum: [daily, weekly, monthly, yearly] }
+
+    TaskPatch:
+      description: Any subset of the task fields (used by PATCH)
+      type: object
+      additionalProperties: false
+      properties: &taskFields
+        title: { type: string, minLength: 1, maxLength: 200, description: Must not be empty or whitespace }
+        description: { type: string, minLength: 1 }
+        completed: { type: boolean, default: false, description: "JSON true/false only" }
+        due_date: { type: string, format: date, nullable: true, description: A real YYYY-MM-DD date }
+        priority: { allOf: [{ $ref: "#/components/schemas/Priority" }], default: medium }
+        recurrence: { allOf: [{ $ref: "#/components/schemas/Recurrence" }], nullable: true }
+
+    TaskInput:
+      description: Full task body (POST / PUT). Unknown fields are rejected.
+      type: object
+      additionalProperties: false
+      required: [title, description]
+      properties: *taskFields
+
+    Task:
+      type: object
+      properties:
+        id: { type: integer }
+        title: { type: string }
+        description: { type: string }
+        completed: { type: boolean }
+        due_date: { type: string, format: date, nullable: true }
+        priority: { $ref: "#/components/schemas/Priority" }
+        recurrence: { allOf: [{ $ref: "#/components/schemas/Recurrence" }], nullable: true }
+        parent: { type: integer, nullable: true, description: Parent task id if this is a subtask }
+        subtask_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    TaskPage:
+      type: object
+      properties:
+        count: { type: integer }
+        next: { type: string, nullable: true }
+        previous: { type: string, nullable: true }
+        results: { type: array, items: { $ref: "#/components/schemas/Task" } }
+
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          required: [code, message, details]
+          properties:
+            code:
+              type: string
+              enum:
+                - VALIDATION_ERROR
+                - INVALID_JSON
+                - INVALID_OPERATION
+                - NOT_FOUND
+                - METHOD_NOT_ALLOWED
+                - IDEMPOTENCY_KEY_REUSED
+                - AI_OUTPUT_INVALID
+                - AI_PARSER_FAILED
+                - AI_UNAVAILABLE
+                - INTERNAL_ERROR
+            message: { type: string }
+            details:
+              type: array
+              items:
+                type: object
+                required: [field, issue]
+                properties:
+                  field: { type: string, example: title }
+                  issue: { type: string, example: must not be empty }
+
+  responses:
+    ValidationError:
+      description: Validation failed
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Validation failed
+              details:
+                - { field: title, issue: must not be empty }
+                - { field: due_date, issue: must be a real date in YYYY-MM-DD format }
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error: { code: NOT_FOUND, message: Task not found, details: [{ field: id, issue: no task with id 999 }] }
+    IdempotencyConflict:
+      description: Idempotency-Key reused with a different request
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error:
+              code: IDEMPOTENCY_KEY_REUSED
+              message: Idempotency-Key was already used with a different request body
+              details: [{ field: Idempotency-Key, issue: reuse the key only to retry the exact same request }]
+    BadAIOutput:
+      description: The parser/breakdown failed or returned invalid data; nothing was saved
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error:
+              code: AI_OUTPUT_INVALID
+              message: The task parser returned data that failed validation; nothing was saved
+              details: [{ field: title, issue: must not be empty }]
+    AIUnavailable:
+      description: TASK_PARSER=llm but LLM_API_KEY is not set
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error: { code: AI_UNAVAILABLE, message: The AI parser is not configured (LLM_API_KEY is missing), details: [] }
