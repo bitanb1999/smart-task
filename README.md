@@ -432,18 +432,3 @@ not shared between worker processes; production would use Redis or a table with 
 - `.vscode/launch.json`: "Django: runserver (debug)". Put breakpoints in `tasks/ai.py` to
   inspect parser and breakdown output.
 
-### What the AI-generated checklist missed
-
-The first AI checklist covered the happy paths plus "empty title" and "bad priority". It
-missed: impossible and malformed dates; non-boolean `completed` (DRF accepts `"yes"`);
-non-string titles; typo fields being silently ignored; 404s on PUT/PATCH/DELETE and on the
-custom actions; bad parser output and parser exceptions; the missing-key 503; subtask of a
-subtask; a single bad breakdown item leaving partial saves; same idempotency key with a
-different body or endpoint; retrying after a failed request; parser re-run on replay; and
-alphabetical (wrong) priority ordering.
-
-What changed as a result: strict field types, unknown-field rejection, a global exception
-handler so DRF's own errors use our shape, validate-all-then-save-atomically in breakdown,
-a request fingerprint that includes method and path, a per-key lock, and semantic
-priority ordering. The full table is in [docs/TESTING.md](docs/TESTING.md), along with how
-to simulate bad model output by temporarily making `parse_task_text` return an empty title.
